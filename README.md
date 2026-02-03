@@ -20,7 +20,7 @@ A Streamlit-based PDF compression application with real-time preview and adjusta
 
 1. Clone the repository:
 ```bash
-git clone https://github.com/yourusername/Compress_PDF.git
+git clone https://github.com/dusancv22/Compress_PDF.git
 cd Compress_PDF
 ```
 

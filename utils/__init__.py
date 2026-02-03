@@ -8,6 +8,7 @@ from .pdf_compressor import (
     render_page_preview,
     estimate_compressed_size,
     get_quality_preset,
+    get_ghostscript_available,
 )
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "render_page_preview",
     "estimate_compressed_size",
     "get_quality_preset",
+    "get_ghostscript_available",
 ]

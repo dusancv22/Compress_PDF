@@ -11,7 +11,6 @@ Features:
 
 import streamlit as st
 from pathlib import Path
-import io
 
 from utils import (
     CompressionSettings,
@@ -20,10 +19,10 @@ from utils import (
     render_page_preview,
     estimate_compressed_size,
     get_quality_preset,
+    get_ghostscript_available,
 )
 
 
-# Page configuration
 st.set_page_config(
     page_title="PDF Compressor",
     page_icon="📄",
@@ -31,7 +30,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Custom CSS for better UI
 st.markdown("""
 <style>
     .main-header {
@@ -43,28 +41,6 @@ st.markdown("""
         font-size: 1.1rem;
         color: #666;
         margin-bottom: 2rem;
-    }
-    .metric-card {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        padding: 1.5rem;
-        border-radius: 12px;
-        color: white;
-        text-align: center;
-    }
-    .metric-value {
-        font-size: 2rem;
-        font-weight: 700;
-    }
-    .metric-label {
-        font-size: 0.9rem;
-        opacity: 0.9;
-    }
-    .success-box {
-        background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
-        padding: 1rem;
-        border-radius: 8px;
-        color: white;
-        text-align: center;
     }
     .stProgress > div > div > div > div {
         background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
@@ -85,8 +61,33 @@ def format_size(size_bytes: int) -> str:
         return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
 
 
+# ---------------------------------------------------------------------------
+# Session-state defaults – only written once on first load
+# ---------------------------------------------------------------------------
+_DEFAULTS = {
+    "preset_index": 2,          # "High Quality"
+    "image_quality": 85,
+    "image_dpi": 200,
+    "linearize": True,
+    "remove_metadata": False,
+    "compress_streams": True,
+    "pdf_data": None,
+    "pdf_info": None,
+    "compressed_result": None,
+    "file_name": None,
+    "est_cache_key": None,      # (dpi, quality, file_name) – invalidates cached estimate
+    "est_cache_value": None,
+}
+
+for key, val in _DEFAULTS.items():
+    if key not in st.session_state:
+        st.session_state[key] = val
+
+PRESET_LABELS = ["Custom", "Maximum Quality", "High Quality", "Medium", "Low", "Minimum Size"]
+PRESET_KEYS   = [None,      "maximum",        "high",         "medium","low", "minimum"]
+
+
 def main():
-    # Header
     st.markdown('<p class="main-header">📄 PDF Compressor</p>', unsafe_allow_html=True)
     st.markdown(
         '<p class="sub-header">Compress your PDFs while maintaining quality. '
@@ -94,100 +95,105 @@ def main():
         unsafe_allow_html=True
     )
 
-    # Initialize session state
-    if "pdf_data" not in st.session_state:
-        st.session_state.pdf_data = None
-    if "pdf_info" not in st.session_state:
-        st.session_state.pdf_info = None
-    if "compressed_result" not in st.session_state:
-        st.session_state.compressed_result = None
-    if "file_name" not in st.session_state:
-        st.session_state.file_name = None
-
-    # Sidebar - Settings
+    # ------------------------------------------------------------------
+    # Sidebar – settings with stable session state
+    # ------------------------------------------------------------------
     with st.sidebar:
         st.header("⚙️ Compression Settings")
 
-        # Preset selector
-        preset = st.selectbox(
+        # Preset selector – when changed, push its values into session state
+        chosen_preset_index = st.selectbox(
             "Quality Preset",
-            ["Custom", "Maximum Quality", "High Quality", "Medium", "Low", "Minimum Size"],
-            index=2,
-            help="Choose a preset or customize settings below"
+            PRESET_LABELS,
+            index=st.session_state.preset_index,
+            help="Choose a preset or customize settings below",
         )
+        # Map label back to index
+        chosen_idx = PRESET_LABELS.index(chosen_preset_index)
 
-        preset_map = {
-            "Maximum Quality": "maximum",
-            "High Quality": "high",
-            "Medium": "medium",
-            "Low": "low",
-            "Minimum Size": "minimum",
-        }
-
-        if preset != "Custom" and preset in preset_map:
-            preset_settings = get_quality_preset(preset_map[preset])
-            default_quality = preset_settings.image_quality
-            default_dpi = preset_settings.image_dpi
-            default_linearize = preset_settings.linearize
-            default_remove_metadata = preset_settings.remove_metadata
-        else:
-            default_quality = 85
-            default_dpi = 150
-            default_linearize = True
-            default_remove_metadata = False
+        # If user switched preset (and it's not "Custom"), apply preset values
+        if chosen_idx != st.session_state.preset_index:
+            st.session_state.preset_index = chosen_idx
+            preset_key = PRESET_KEYS[chosen_idx]
+            if preset_key:
+                p = get_quality_preset(preset_key)
+                st.session_state.image_quality   = p.image_quality
+                st.session_state.image_dpi       = p.image_dpi
+                st.session_state.linearize       = p.linearize
+                st.session_state.remove_metadata = p.remove_metadata
+            st.rerun()
 
         st.divider()
         st.subheader("Image Settings")
 
-        image_quality = st.slider(
+        # Sliders read/write session state directly – no value= reset
+        st.session_state.image_quality = st.slider(
             "Image Quality",
-            min_value=10,
-            max_value=100,
-            value=default_quality,
+            min_value=10, max_value=100,
+            value=st.session_state.image_quality,
             step=5,
-            help="Higher = better quality, larger file. Recommended: 70-85"
+            help="Higher = better quality, larger file. Recommended: 70-85",
         )
 
-        image_dpi = st.slider(
+        st.session_state.image_dpi = st.slider(
             "Image DPI",
-            min_value=72,
-            max_value=300,
-            value=default_dpi,
+            min_value=72, max_value=300,
+            value=st.session_state.image_dpi,
             step=10,
-            help="Higher = sharper images, larger file. Screen: 72-150, Print: 200-300"
+            help="Higher = sharper images, larger file. Screen: 72-150, Print: 200-300",
         )
+
+        # If user manually moved a slider away from preset values, snap dropdown to Custom
+        if chosen_idx != 0 and PRESET_KEYS[chosen_idx]:
+            p = get_quality_preset(PRESET_KEYS[chosen_idx])
+            if (st.session_state.image_quality != p.image_quality or
+                st.session_state.image_dpi != p.image_dpi):
+                st.session_state.preset_index = 0  # "Custom"
 
         st.divider()
         st.subheader("Optimization")
 
-        linearize = st.checkbox(
+        st.session_state.linearize = st.checkbox(
             "Optimize for Web",
-            value=default_linearize,
-            help="Enables fast web viewing (linearization)"
+            value=st.session_state.linearize,
+            help="Enables fast web viewing (linearization)",
         )
-
-        remove_metadata = st.checkbox(
+        st.session_state.remove_metadata = st.checkbox(
             "Remove Metadata",
-            value=default_remove_metadata,
-            help="Remove author, creation date, etc."
+            value=st.session_state.remove_metadata,
+            help="Remove author, creation date, etc.",
         )
-
-        compress_streams = st.checkbox(
+        st.session_state.compress_streams = st.checkbox(
             "Compress Streams",
-            value=True,
-            help="Apply compression to PDF streams"
+            value=st.session_state.compress_streams,
+            help="Apply compression to PDF streams",
         )
 
-    # Create settings object
+        # Ghostscript status
+        st.divider()
+        gs_available, _ = get_ghostscript_available()
+        if gs_available:
+            st.success("✓ Ghostscript detected")
+            st.caption("Using industry-standard compression")
+        else:
+            st.warning("⚠ Ghostscript not found")
+            st.caption("Install Ghostscript for better compression")
+            st.markdown("[Download Ghostscript](https://ghostscript.com/releases/gsdnld.html)")
+
+    # ------------------------------------------------------------------
+    # Build settings object from session state
+    # ------------------------------------------------------------------
     settings = CompressionSettings(
-        image_quality=image_quality,
-        image_dpi=image_dpi,
-        linearize=linearize,
-        remove_metadata=remove_metadata,
-        compress_streams=compress_streams,
+        image_quality=st.session_state.image_quality,
+        image_dpi=st.session_state.image_dpi,
+        linearize=st.session_state.linearize,
+        remove_metadata=st.session_state.remove_metadata,
+        compress_streams=st.session_state.compress_streams,
     )
 
-    # Main content area
+    # ------------------------------------------------------------------
+    # File upload
+    # ------------------------------------------------------------------
     col_upload, col_info = st.columns([2, 1])
 
     with col_upload:
@@ -199,67 +205,73 @@ def main():
         )
 
     if uploaded_file is not None:
-        # Read file if new upload
+        # Load into session state on new upload
         if (st.session_state.file_name != uploaded_file.name or
-            st.session_state.pdf_data is None):
+                st.session_state.pdf_data is None):
             with st.spinner("Loading PDF..."):
                 st.session_state.pdf_data = uploaded_file.read()
                 st.session_state.pdf_info = get_pdf_info(st.session_state.pdf_data)
                 st.session_state.file_name = uploaded_file.name
                 st.session_state.compressed_result = None
+                st.session_state.est_cache_key = None  # invalidate estimate cache
 
         pdf_info = st.session_state.pdf_info
 
         with col_info:
             st.metric("File Size", format_size(pdf_info["size_bytes"]))
 
-        # File information
-        st.divider()
+        # ------------------------------------------------------------------
+        # Estimation – cached so it only re-runs when settings actually change
+        # ------------------------------------------------------------------
+        current_cache_key = (settings.image_dpi, settings.image_quality, st.session_state.file_name)
+        if st.session_state.est_cache_key != current_cache_key:
+            with st.spinner("Calculating estimate…"):
+                st.session_state.est_cache_value = estimate_compressed_size(
+                    st.session_state.pdf_data, settings
+                )
+                st.session_state.est_cache_key = current_cache_key
 
+        estimated_size = st.session_state.est_cache_value
+
+        # Info row
+        st.divider()
         info_cols = st.columns(4)
         with info_cols[0]:
             st.metric("Pages", pdf_info["page_count"])
         with info_cols[1]:
             st.metric("Images", pdf_info["image_count"])
         with info_cols[2]:
-            estimated_size = estimate_compressed_size(st.session_state.pdf_data, settings)
-            st.metric(
-                "Estimated Size",
-                format_size(estimated_size),
-                delta=f"-{(1 - estimated_size / pdf_info['size_bytes']) * 100:.1f}%"
-            )
+            pct = (1 - estimated_size / pdf_info["size_bytes"]) * 100
+            st.metric("Estimated Size", format_size(estimated_size),
+                      delta=f"-{pct:.1f}%")
         with info_cols[3]:
-            potential_saving = pdf_info["size_bytes"] - estimated_size
-            st.metric("Potential Savings", format_size(potential_saving))
+            st.metric("Potential Savings",
+                      format_size(pdf_info["size_bytes"] - estimated_size))
 
         st.divider()
 
-        # Preview section
+        # ------------------------------------------------------------------
+        # Preview
+        # ------------------------------------------------------------------
         st.subheader("📑 Page Preview")
 
-        preview_cols = st.columns([1, 1])
-
-        # Page selector
         if pdf_info["page_count"] > 1:
             preview_page = st.slider(
                 "Select Page to Preview",
-                min_value=1,
-                max_value=pdf_info["page_count"],
-                value=1
+                min_value=1, max_value=pdf_info["page_count"], value=1
             ) - 1
         else:
             preview_page = 0
 
-        # Render previews
+        preview_cols = st.columns([1, 1])
+
         with preview_cols[0]:
             st.markdown("**Original**")
             try:
-                original_preview = render_page_preview(
-                    st.session_state.pdf_data,
-                    page_num=preview_page,
-                    zoom=1.0
+                st.image(
+                    render_page_preview(st.session_state.pdf_data, page_num=preview_page),
+                    use_container_width=True,
                 )
-                st.image(original_preview, use_container_width=True)
             except Exception as e:
                 st.error(f"Could not render preview: {e}")
 
@@ -267,12 +279,13 @@ def main():
             if st.session_state.compressed_result is not None:
                 st.markdown("**Compressed**")
                 try:
-                    compressed_preview = render_page_preview(
-                        st.session_state.compressed_result.compressed_data,
-                        page_num=preview_page,
-                        zoom=1.0
+                    st.image(
+                        render_page_preview(
+                            st.session_state.compressed_result.compressed_data,
+                            page_num=preview_page,
+                        ),
+                        use_container_width=True,
                     )
-                    st.image(compressed_preview, use_container_width=True)
                 except Exception as e:
                     st.error(f"Could not render preview: {e}")
             else:
@@ -281,7 +294,9 @@ def main():
 
         st.divider()
 
-        # Compress button
+        # ------------------------------------------------------------------
+        # Compress / Download
+        # ------------------------------------------------------------------
         compress_col, download_col = st.columns(2)
 
         with compress_col:
@@ -292,17 +307,17 @@ def main():
                 def update_progress(value):
                     progress_bar.progress(value / 100)
                     if value < 60:
-                        status_text.text("Compressing images...")
+                        status_text.text("Compressing images…")
                     elif value < 90:
-                        status_text.text("Optimizing PDF structure...")
+                        status_text.text("Optimizing PDF structure…")
                     else:
-                        status_text.text("Finalizing...")
+                        status_text.text("Finalizing…")
 
-                with st.spinner("Compressing PDF..."):
+                with st.spinner("Compressing PDF…"):
                     result = compress_pdf(
                         st.session_state.pdf_data,
                         settings,
-                        progress_callback=update_progress
+                        progress_callback=update_progress,
                     )
                     st.session_state.compressed_result = result
 
@@ -313,10 +328,7 @@ def main():
         with download_col:
             if st.session_state.compressed_result is not None:
                 result = st.session_state.compressed_result
-
-                # Generate output filename
-                original_name = Path(st.session_state.file_name).stem
-                output_name = f"{original_name}_compressed.pdf"
+                output_name = f"{Path(st.session_state.file_name).stem}_compressed.pdf"
 
                 st.download_button(
                     label="📥 Download Compressed PDF",
@@ -327,7 +339,9 @@ def main():
                     use_container_width=True,
                 )
 
+        # ------------------------------------------------------------------
         # Results
+        # ------------------------------------------------------------------
         if st.session_state.compressed_result is not None:
             result = st.session_state.compressed_result
 
@@ -343,7 +357,7 @@ def main():
                 st.metric(
                     "Reduction",
                     f"{result.compression_ratio:.1f}%",
-                    delta=f"-{format_size(result.original_size - result.compressed_size)}"
+                    delta=f"-{format_size(result.original_size - result.compressed_size)}",
                 )
             with result_cols[3]:
                 ratio = result.original_size / result.compressed_size if result.compressed_size > 0 else 1
@@ -362,38 +376,27 @@ def main():
                 )
 
     else:
-        # No file uploaded - show instructions
         st.info(
             "👆 Upload a PDF file to get started. "
             "You can adjust compression settings in the sidebar."
         )
 
-        # Feature highlights
         st.divider()
         st.subheader("✨ Features")
 
         feature_cols = st.columns(3)
         with feature_cols[0]:
-            st.markdown("""
-            **🎚️ Adjustable Quality**
-
-            Fine-tune image quality and DPI
-            to balance size and clarity.
-            """)
+            st.markdown("**🎚️ Adjustable Quality**\n\n"
+                        "Fine-tune image quality and DPI\n"
+                        "to balance size and clarity.")
         with feature_cols[1]:
-            st.markdown("""
-            **👀 Side-by-Side Preview**
-
-            Compare original and compressed
-            pages before downloading.
-            """)
+            st.markdown("**👀 Side-by-Side Preview**\n\n"
+                        "Compare original and compressed\n"
+                        "pages before downloading.")
         with feature_cols[2]:
-            st.markdown("""
-            **📊 Real-time Estimates**
-
-            See estimated file size as
-            you adjust settings.
-            """)
+            st.markdown("**📊 Real-time Estimates**\n\n"
+                        "Estimated size is calculated by\n"
+                        "actually compressing a sample page.")
 
 
 if __name__ == "__main__":
